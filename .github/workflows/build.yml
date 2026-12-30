@@ -1,0 +1,128 @@
+name: Build & Test
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+  release:
+    types: [published]
+
+jobs:
+  firmware-build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install PlatformIO
+        run: |
+          pip install --upgrade platformio
+
+      - name: Build firmware (nodemcuv2)
+        run: |
+          pio run -e nodemcuv2
+        env:
+          VERSION: ${{ github.ref_name }}
+          BUILD_DATE: ${{ github.event.head_commit.timestamp }}
+
+      - name: Build native tests
+        run: |
+          pio run -e native -t clean
+          pio test -e native
+
+      - name: Run native unit tests
+        run: |
+          pio test -e native --verbose
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' || github.event_name == 'release'
+        with:
+          name: firmware-${{ github.sha }}
+          path: .pio/build/nodemcuv2/firmware.bin
+          retention-days: 30
+
+  pcb-validation:
+    runs-on: ubuntu-22.04
+    container:
+      image: kicad/kicad:7.0
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run KiCad DRC
+        run: |
+          cd hardware/kicad
+          kicad-cli pcb drc smart_stick.kicad_pcb --output drc_report.txt --exit-code-violations
+          cat drc_report.txt
+
+      - name: Generate BOM
+        run: |
+          cd hardware/kicad
+          kicad-cli sch export bom smart_stick.kicad_sch --output bom.csv --fields "Reference,Value,Footprint,LCSC Part #,DigiKey Part #,Quantity"
+          cat bom.csv
+
+      - name: Generate Gerbers
+        run: |
+          cd hardware/kicad
+          mkdir -p gerber
+          kicad-cli pcb export gerber smart_stick.kicad_pcb --output gerber/ --layers "F.Cu,B.Cu,F.Silkscreen,B.Silkscreen,F.Mask,B.Mask,Edge.Cuts" --drill-origin plot
+          kicad-cli pcb export drill smart_stick.kicad_pcb --output gerber/ --drill-origin plot
+          zip -r gerber.zip gerber/
+
+      - name: Upload Gerber artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gerber-${{ github.sha }}
+          path: hardware/kicad/gerber.zip
+          retention-days: 30
+
+  enclosure-validation:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate STL files
+        run: |
+          python3 -c "
+          import os
+          stl_dir = 'hardware/stl'
+          for f in os.listdir(stl_dir):
+              if f.endswith('.stl'):
+                  path = os.path.join(stl_dir, f)
+                  size = os.path.getsize(path)
+                  print(f'{f}: {size} bytes - OK' if size > 1000 else f'{f}: TOO SMALL')
+          "
+
+  release-artifacts:
+    runs-on: ubuntu-22.04
+    needs: [firmware-build, pcb-validation, enclosure-validation]
+    if: github.event_name == 'release'
+    steps:
+      - name: Download firmware artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: firmware-${{ github.sha }}
+          path: artifacts/firmware
+
+      - name: Download Gerber artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: gerber-${{ github.sha }}
+          path: artifacts/gerber
+
+      - name: Create release assets
+        uses: softprops/action-gh-release@v1
+        with:
+          files: |
+            artifacts/firmware/firmware.bin
+            artifacts/gerber/gerber.zip
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
